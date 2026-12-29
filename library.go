@@ -6,13 +6,66 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
+
+var errSymlinkNotAllowed = errString("symlinks are not allowed")
+
+type refLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+type keyLocker struct {
+	mu    sync.Mutex
+	locks map[string]*refLock
+}
+
+var modelLocks = &keyLocker{locks: map[string]*refLock{}}
+
+func (k *keyLocker) lock(key string) func() {
+	k.mu.Lock()
+	entry := k.locks[key]
+	if entry == nil {
+		entry = &refLock{}
+		k.locks[key] = entry
+	}
+	entry.refs++
+	k.mu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		k.mu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(k.locks, key)
+		}
+		k.mu.Unlock()
+	}
+}
+
+func rejectSymlink(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return errSymlinkNotAllowed
+	}
+	return nil
+}
 
 var (
 	modelIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,80}$`)
@@ -95,14 +148,6 @@ func safeFilePath(dir, name string) (string, error) {
 	return path, nil
 }
 
-func modelDir(id string) string {
-	dir, err := safeModelDir(id)
-	if err != nil {
-		return filepath.Join(modelsRoot(), "__invalid__")
-	}
-	return dir
-}
-
 func slugID(name string) string {
 	base := strings.TrimSuffix(filepath.Base(name), filepath.Ext(name))
 	base = strings.ToLower(base)
@@ -114,7 +159,7 @@ func slugID(name string) string {
 			b.WriteByte('-')
 		}
 	}
-	id := strings.Trim(b.String(), "-.")
+	id := strings.Trim(b.String(), "-._")
 	if id == "" {
 		id = "model"
 	}
@@ -176,7 +221,14 @@ func readModel(id string) (modelRecord, error) {
 	if err != nil {
 		return modelRecord{}, err
 	}
-	raw, err := os.ReadFile(filepath.Join(dir, "model.json"))
+	if err := rejectSymlink(dir); err != nil {
+		return modelRecord{}, err
+	}
+	jsonPath := filepath.Join(dir, "model.json")
+	if err := rejectSymlink(jsonPath); err != nil {
+		return modelRecord{}, err
+	}
+	raw, err := os.ReadFile(jsonPath)
 	if err != nil {
 		return modelRecord{}, err
 	}
@@ -188,6 +240,9 @@ func readModel(id string) (modelRecord, error) {
 }
 
 func writeModelAt(dir string, record modelRecord) error {
+	if err := rejectSymlink(dir); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
@@ -199,7 +254,36 @@ func writeModelAt(dir string, record modelRecord) error {
 	if err := underRoot(modelsRoot(), path); err != nil {
 		return err
 	}
-	return os.WriteFile(path, raw, 0o644)
+	if err := rejectSymlink(path); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".model-*.json.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func writeModel(record modelRecord) error {
@@ -215,6 +299,9 @@ func deleteModel(id string) error {
 	if err != nil {
 		return err
 	}
+	if err := rejectSymlink(dir); err != nil {
+		return err
+	}
 	return os.RemoveAll(dir)
 }
 
@@ -225,10 +312,12 @@ func listWeightFiles(directory string) ([]string, error) {
 	}
 	files := []string{}
 	for _, entry := range entries {
-		if entry.IsDir() || entry.Name() == "model.json" || strings.HasSuffix(entry.Name(), ".part") {
+		name := entry.Name()
+		if entry.IsDir() || name == "model.json" || strings.HasSuffix(name, ".part") ||
+			(strings.HasPrefix(name, ".model-") && strings.HasSuffix(name, ".tmp")) {
 			continue
 		}
-		files = append(files, entry.Name())
+		files = append(files, name)
 	}
 	return files, nil
 }
@@ -282,34 +371,55 @@ func checkShardSets(files []string) error {
 }
 
 func finalizeDir(directory, id, source, repo, commit string, files []string) (modelRecord, error) {
+	return finalizeDirWithHashes(directory, id, source, repo, commit, files, nil)
+}
+
+func finalizeDirWithHashes(directory, id, source, repo, commit string, files []string, hashes map[string]string) (modelRecord, error) {
 	if !modelIDPattern.MatchString(id) {
 		return modelRecord{}, fmt.Errorf("invalid model id")
 	}
-	if err := checkShardSets(files); err != nil {
+	if err := rejectSymlink(directory); err != nil {
+		return modelRecord{}, err
+	}
+	sorted := append([]string(nil), files...)
+	sort.Strings(sorted)
+	if err := checkShardSets(sorted); err != nil {
 		return modelRecord{}, err
 	}
 	var primary string
+	var primaryName string
 	var size int64
 	vision := false
 	names := []string{}
-	for _, name := range files {
+	for _, name := range sorted {
 		path, err := safeFilePath(directory, name)
 		if err != nil {
 			return modelRecord{}, err
 		}
-		info, err := os.Stat(path)
+		info, err := os.Lstat(path)
 		if err != nil {
 			return modelRecord{}, err
 		}
-		size += info.Size()
+		if info.Mode()&os.ModeSymlink != 0 {
+			return modelRecord{}, errSymlinkNotAllowed
+		}
+		if !info.Mode().IsRegular() {
+			return modelRecord{}, fmt.Errorf("invalid file type")
+		}
+		fileSize := info.Size()
+		if fileSize > math.MaxInt64-size {
+			return modelRecord{}, fmt.Errorf("total model size overflow")
+		}
+		size += fileSize
 		names = append(names, name)
 		lower := strings.ToLower(name)
-		if strings.HasPrefix(lower, "mmproj") {
+		if isGGUFName(name) && strings.HasPrefix(lower, "mmproj") {
 			vision = true
 			continue
 		}
 		if primary == "" && isGGUFName(name) {
 			primary = path
+			primaryName = name
 		}
 	}
 	if primary == "" {
@@ -319,24 +429,29 @@ func finalizeDir(directory, id, source, repo, commit string, files []string) (mo
 	if err != nil {
 		return modelRecord{}, err
 	}
-	sum, err := fileSHA256(primary)
-	if err != nil {
-		return modelRecord{}, err
+	sum := hashes[primaryName]
+	if sum == "" {
+		sum, err = fileSHA256(primary)
+		if err != nil {
+			return modelRecord{}, err
+		}
 	}
 	display := info.Name
 	if display == "" {
 		display = id
+	}
+	var runtime map[string]any
+	if existing, err := readModel(id); err == nil {
+		runtime = existing.Runtime
 	}
 	record := modelRecord{
 		ID: id, DisplayName: display, Source: source, Repo: repo, Commit: commit,
 		Files: names, SizeBytes: size, SHA256: sum, Architecture: info.Architecture,
 		Quantization: info.Quantization, ParameterCount: info.ParameterCount,
 		ContextLength: info.ContextLength, EmbeddingLength: info.EmbeddingLength,
-		BlockCount: info.BlockCount, EstimatedRAM: estimateRAM(size, info),
+		BlockCount: info.BlockCount, EstimatedRAM: estimateRAMForRuntime(size, info, runtime),
 		Vision: vision, Embedding: strings.Contains(strings.ToLower(info.Architecture), "bert"),
-	}
-	if existing, err := readModel(id); err == nil {
-		record.Runtime = existing.Runtime
+		Runtime: runtime,
 	}
 	return record, writeModelAt(directory, record)
 }
@@ -346,11 +461,20 @@ func promoteStaging(staging, id string) error {
 	if err != nil {
 		return err
 	}
+	if err := rejectSymlink(dest); err != nil {
+		return err
+	}
+	if err := rejectSymlink(staging); err != nil {
+		return err
+	}
+	if _, err := os.Stat(staging); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(stagingRoot(), 0o755); err != nil {
 		return err
 	}
 	var backup string
-	if _, err := os.Stat(dest); err == nil {
+	if _, err := os.Lstat(dest); err == nil {
 		backup = filepath.Join(stagingRoot(), fmt.Sprintf("old-%s-%d", id, time.Now().UnixNano()))
 		if err := os.Rename(dest, backup); err != nil {
 			return err
@@ -370,10 +494,50 @@ func promoteStaging(staging, id string) error {
 	return nil
 }
 
+func cacheHalfBytes(runtime map[string]any, key string) uint64 {
+	if runtime == nil {
+		return 4
+	}
+	raw, _ := runtime[key].(string)
+	switch raw {
+	case "q8_0":
+		return 2
+	case "q4_0":
+		return 1
+	default:
+		return 4
+	}
+}
+
+func checkedMulUint64(a, b uint64) (uint64, bool) {
+	if a == 0 || b == 0 {
+		return 0, true
+	}
+	if a > math.MaxUint64/b {
+		return 0, false
+	}
+	return a * b, true
+}
+
 func estimateRAM(size int64, info ggufInfo) int64 {
+	return estimateRAMForRuntime(size, info, nil)
+}
+
+func estimateRAMForRuntime(size int64, info ggufInfo, runtime map[string]any) int64 {
+	const overhead = int64(256 << 20)
+	if size < 0 {
+		size = 0
+	}
 	context := info.ContextLength
 	if context == 0 || context > 8192 {
 		context = 8192
+	}
+	if runtime != nil {
+		if raw, ok := runtime["ctx"]; ok {
+			if n, err := jsonInt(raw, 1, 1<<20); err == nil {
+				context = uint64(n)
+			}
+		}
 	}
 	layers := info.BlockCount
 	if layers == 0 {
@@ -383,8 +547,30 @@ func estimateRAM(size int64, info ggufInfo) int64 {
 	if embed == 0 {
 		embed = 4096
 	}
-	kv := int64(layers) * int64(context) * int64(embed) * 4
-	return size + kv + 256<<20
+	halfBytes := cacheHalfBytes(runtime, "cache_k") + cacheHalfBytes(runtime, "cache_v")
+	kv, ok := checkedMulUint64(layers, context)
+	if ok {
+		kv, ok = checkedMulUint64(kv, embed)
+	}
+	if ok {
+		kv, ok = checkedMulUint64(kv, halfBytes)
+	}
+	if !ok {
+		return math.MaxInt64
+	}
+	kv /= 2
+	if kv > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	total := int64(kv)
+	if size > math.MaxInt64-total {
+		return math.MaxInt64
+	}
+	total += size
+	if overhead > math.MaxInt64-total {
+		return math.MaxInt64
+	}
+	return total + overhead
 }
 
 func fileSHA256(path string) (string, error) {
@@ -403,10 +589,15 @@ func fileSHA256(path string) (string, error) {
 func diskUsed() int64 {
 	var used int64
 	_ = filepath.Walk(modelsRoot(), func(path string, info os.FileInfo, walkErr error) error {
-		if walkErr != nil || info.IsDir() {
+		if walkErr != nil || !info.Mode().IsRegular() {
 			return nil
 		}
-		used += info.Size()
+		fileSize := info.Size()
+		if fileSize > math.MaxInt64-used {
+			used = math.MaxInt64
+			return nil
+		}
+		used += fileSize
 		return nil
 	})
 	return used

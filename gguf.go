@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -10,16 +11,18 @@ import (
 )
 
 const (
-	ggufMagic          = "GGUF"
-	ggufDefaultAlign   = 32
-	maxGGUFKVCount     = 65536
-	maxGGUFTensorCount = 1 << 20
-	maxGGUFArrayLen    = 1 << 21
-	maxGGUFNesting     = 4
-	maxGGUFKeyBytes    = 65535
-	maxGGUFStringBytes = 16 << 20
-	maxGGUFTensorName  = 64
-	maxGGUFDims        = 4
+	ggufMagic                 = "GGUF"
+	ggufDefaultAlign          = 32
+	maxGGUFKVCount            = 65536
+	maxGGUFTensorCount        = 1 << 20
+	maxGGUFArrayLen           = 1 << 21
+	maxGGUFArrayElementsTotal = 8 << 20
+	maxGGUFNesting            = 4
+	maxGGUFKeyBytes           = 65535
+	maxGGUFStringBytes        = 16 << 20
+	maxGGUFKeptStringBytes    = 64 << 10
+	maxGGUFTensorName         = 64
+	maxGGUFDims               = 4
 )
 
 type ggufInfo struct {
@@ -97,11 +100,40 @@ func inspectGGUF(path string) (ggufInfo, error) {
 	if err != nil {
 		return ggufInfo{}, err
 	}
-	return readGGUF(file, info.Size())
+	return readGGUF(bufio.NewReaderSize(file, 64<<10), info.Size())
+}
+
+type ggufReadState struct {
+	reader        *countingReader
+	fileSize      int64
+	arrayElements uint64
+}
+
+func (state *ggufReadState) remaining() (uint64, error) {
+	rem := state.fileSize - state.reader.n
+	if rem < 0 {
+		return 0, fmt.Errorf("GGUF file is truncated")
+	}
+	return uint64(rem), nil
+}
+
+func keepGGUFKey(key string) bool {
+	switch key {
+	case "general.architecture", "general.name", "general.file_type",
+		"general.alignment", "general.parameter_count":
+		return true
+	}
+	return strings.HasSuffix(key, ".context_length") ||
+		strings.HasSuffix(key, ".embedding_length") ||
+		strings.HasSuffix(key, ".block_count")
 }
 
 func readGGUF(reader io.Reader, fileSize int64) (ggufInfo, error) {
+	if fileSize < 0 {
+		return ggufInfo{}, fmt.Errorf("invalid GGUF file size")
+	}
 	counted := &countingReader{r: reader}
+	state := &ggufReadState{reader: counted, fileSize: fileSize}
 	header := make([]byte, 24)
 	if _, err := io.ReadFull(counted, header); err != nil {
 		return ggufInfo{}, fmt.Errorf("read GGUF header: %w", err)
@@ -121,18 +153,28 @@ func readGGUF(reader io.Reader, fileSize int64) (ggufInfo, error) {
 	if kvCount > maxGGUFKVCount {
 		return ggufInfo{}, fmt.Errorf("GGUF metadata count is too large")
 	}
+	remaining, err := state.remaining()
+	if err != nil {
+		return ggufInfo{}, err
+	}
+	if kvCount > remaining/12 {
+		return ggufInfo{}, fmt.Errorf("GGUF file is truncated")
+	}
 	values := map[string]any{}
 	alignment := uint64(ggufDefaultAlign)
 	for i := uint64(0); i < kvCount; i++ {
-		key, err := readGGUFString(counted, maxGGUFKeyBytes)
+		key, err := readGGUFString(state, maxGGUFKeyBytes, true)
 		if err != nil {
 			return ggufInfo{}, err
 		}
-		value, err := readGGUFValue(counted, 0)
+		keep := keepGGUFKey(key)
+		value, err := readGGUFValue(state, 0, keep)
 		if err != nil {
 			return ggufInfo{}, err
 		}
-		values[key] = value
+		if keep {
+			values[key] = value
+		}
 		if key == "general.alignment" {
 			if align := uintValue(value); align > 0 {
 				alignment = align
@@ -142,9 +184,17 @@ func readGGUF(reader io.Reader, fileSize int64) (ggufInfo, error) {
 	if alignment < 8 || alignment > 1<<16 || alignment&(alignment-1) != 0 {
 		return ggufInfo{}, fmt.Errorf("invalid GGUF alignment")
 	}
+	remaining, err = state.remaining()
+	if err != nil {
+		return ggufInfo{}, err
+	}
+	if tensorCount > remaining/32 {
+		return ggufInfo{}, fmt.Errorf("GGUF file is truncated")
+	}
 	var payloadEnd uint64
+	var dims [maxGGUFDims]uint64
 	for i := uint64(0); i < tensorCount; i++ {
-		name, err := readGGUFString(counted, maxGGUFTensorName)
+		name, err := readGGUFString(state, maxGGUFTensorName, true)
 		if err != nil {
 			return ggufInfo{}, err
 		}
@@ -158,7 +208,6 @@ func readGGUF(reader io.Reader, fileSize int64) (ggufInfo, error) {
 		if nDims == 0 || nDims > maxGGUFDims {
 			return ggufInfo{}, fmt.Errorf("invalid GGUF tensor dimensions")
 		}
-		dims := make([]uint64, nDims)
 		elements := uint64(1)
 		for d := uint32(0); d < nDims; d++ {
 			if err := binary.Read(counted, binary.LittleEndian, &dims[d]); err != nil {
@@ -202,20 +251,22 @@ func readGGUF(reader io.Reader, fileSize int64) (ggufInfo, error) {
 			payloadEnd = end
 		}
 	}
-	dataStart := counted.n
-	if tensorCount > 0 {
-		if pad := dataStart % int64(alignment); pad != 0 {
-			dataStart += int64(alignment) - pad
-		}
-	}
 	if fileSize < counted.n {
 		return ggufInfo{}, fmt.Errorf("GGUF file is truncated")
 	}
+	dataStart := uint64(counted.n)
 	if tensorCount > 0 {
-		if dataStart < 0 || uint64(dataStart) > uint64(fileSize) {
+		if pad := dataStart % alignment; pad != 0 {
+			add := alignment - pad
+			if dataStart > math.MaxUint64-add {
+				return ggufInfo{}, fmt.Errorf("GGUF file is truncated")
+			}
+			dataStart += add
+		}
+		if dataStart > uint64(fileSize) {
 			return ggufInfo{}, fmt.Errorf("GGUF file is truncated")
 		}
-		if payloadEnd > uint64(fileSize)-uint64(dataStart) {
+		if payloadEnd > uint64(fileSize)-dataStart {
 			return ggufInfo{}, fmt.Errorf("GGUF tensor payload exceeds file size")
 		}
 	}
@@ -245,33 +296,62 @@ func tensorBytes(elements uint64, info ggmlTypeSize) (uint64, error) {
 	return blocks * info.size, nil
 }
 
-func readGGUFString(reader io.Reader, max uint64) (string, error) {
+func readGGUFString(state *ggufReadState, max uint64, keep bool) (string, error) {
 	var length uint64
-	if err := binary.Read(reader, binary.LittleEndian, &length); err != nil {
+	if err := binary.Read(state.reader, binary.LittleEndian, &length); err != nil {
 		return "", err
 	}
 	if length > max {
 		return "", fmt.Errorf("GGUF string is too long")
 	}
+	remaining, err := state.remaining()
+	if err != nil {
+		return "", err
+	}
+	if length > remaining {
+		return "", fmt.Errorf("GGUF file is truncated")
+	}
+	if !keep || length > maxGGUFKeptStringBytes {
+		if _, err := io.CopyN(io.Discard, state.reader, int64(length)); err != nil {
+			return "", err
+		}
+		return "", nil
+	}
 	buffer := make([]byte, length)
-	if _, err := io.ReadFull(reader, buffer); err != nil {
+	if _, err := io.ReadFull(state.reader, buffer); err != nil {
 		return "", err
 	}
 	return string(buffer), nil
 }
 
-func readGGUFValue(reader io.Reader, depth int) (any, error) {
-	var kind uint32
-	if err := binary.Read(reader, binary.LittleEndian, &kind); err != nil {
-		return nil, err
+func scalarGGUFSize(kind uint32) (uint64, bool) {
+	switch kind {
+	case 0, 1, 7:
+		return 1, true
+	case 2, 3:
+		return 2, true
+	case 4, 5, 6:
+		return 4, true
+	case 10, 11, 12:
+		return 8, true
+	default:
+		return 0, false
 	}
-	return readGGUFTyped(reader, kind, depth)
 }
 
-func readGGUFTyped(reader io.Reader, kind uint32, depth int) (any, error) {
+func readGGUFValue(state *ggufReadState, depth int, keep bool) (any, error) {
+	var kind uint32
+	if err := binary.Read(state.reader, binary.LittleEndian, &kind); err != nil {
+		return nil, err
+	}
+	return readGGUFTyped(state, kind, depth, keep)
+}
+
+func readGGUFTyped(state *ggufReadState, kind uint32, depth int, keep bool) (any, error) {
 	if depth > maxGGUFNesting {
 		return nil, fmt.Errorf("GGUF array nesting is too deep")
 	}
+	reader := state.reader
 	switch kind {
 	case 0:
 		var value uint8
@@ -299,7 +379,7 @@ func readGGUFTyped(reader io.Reader, kind uint32, depth int) (any, error) {
 		err := binary.Read(reader, binary.LittleEndian, &value)
 		return value != 0, err
 	case 8:
-		return readGGUFString(reader, maxGGUFStringBytes)
+		return readGGUFString(state, maxGGUFStringBytes, keep)
 	case 9:
 		var item uint32
 		if err := binary.Read(reader, binary.LittleEndian, &item); err != nil {
@@ -312,8 +392,31 @@ func readGGUFTyped(reader io.Reader, kind uint32, depth int) (any, error) {
 		if count > maxGGUFArrayLen {
 			return nil, fmt.Errorf("GGUF array is too long")
 		}
+		if count > maxGGUFArrayElementsTotal-state.arrayElements {
+			return nil, fmt.Errorf("GGUF array element count is too large")
+		}
+		state.arrayElements += count
+		remaining, err := state.remaining()
+		if err != nil {
+			return nil, err
+		}
+		if size, ok := scalarGGUFSize(item); ok {
+			if count > remaining/size {
+				return nil, fmt.Errorf("GGUF file is truncated")
+			}
+			if _, err := io.CopyN(io.Discard, reader, int64(count*size)); err != nil {
+				return nil, err
+			}
+			return nil, nil
+		}
+		if item == 8 && count > remaining/8 {
+			return nil, fmt.Errorf("GGUF file is truncated")
+		}
+		if item == 9 && count > remaining/12 {
+			return nil, fmt.Errorf("GGUF file is truncated")
+		}
 		for i := uint64(0); i < count; i++ {
-			if _, err := readGGUFTyped(reader, item, depth+1); err != nil {
+			if _, err := readGGUFTyped(state, item, depth+1, false); err != nil {
 				return nil, err
 			}
 		}

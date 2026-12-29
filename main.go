@@ -1,7 +1,10 @@
 package main
 
 import (
+	"context"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,19 +12,46 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
+const (
+	maxMultipartNonFileParts = 16
+	maxMultipartNonFileBytes = 64 << 10
+)
+
+func resolvePort() (string, error) {
+	port := os.Getenv("PORT")
+	if port == "" {
+		return "8090", nil
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
+		return "", fmt.Errorf("invalid PORT %q", port)
+	}
+	return port, nil
+}
+
 func main() {
+	port, err := resolvePort()
+	if err != nil {
+		log.Fatal(err)
+	}
 	if len(os.Args) > 1 && os.Args[1] == "health" {
 		client := &http.Client{Timeout: 2 * time.Second}
-		response, err := client.Get("http://127.0.0.1:8090/health")
-		if err != nil || response.StatusCode != http.StatusOK {
+		response, err := client.Get("http://127.0.0.1:" + port + "/health")
+		if err != nil {
 			os.Exit(1)
 		}
 		_ = response.Body.Close()
+		if response.StatusCode != http.StatusOK {
+			os.Exit(1)
+		}
 		return
 	}
 	if err := os.MkdirAll(modelsRoot(), 0o755); err != nil {
@@ -30,11 +60,10 @@ func main() {
 	if err := os.MkdirAll(stagingRoot(), 0o755); err != nil {
 		log.Fatal(err)
 	}
-	store := newDownloadStore()
-	address := ":8090"
-	if port := os.Getenv("PORT"); port != "" {
-		address = ":" + port
-	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	store := newDownloadStoreWithContext(ctx)
+	address := ":" + port
 	server := &http.Server{
 		Addr:              address,
 		Handler:           withAuth(newMux(store)),
@@ -44,8 +73,17 @@ func main() {
 		IdleTimeout:    120 * time.Second,
 		MaxHeaderBytes: 1 << 20,
 	}
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = server.Shutdown(shutdownCtx)
+	}()
 	log.Printf("listening on %s", address)
-	log.Fatal(server.ListenAndServe())
+	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatal(err)
+	}
+	store.wait(5 * time.Second)
 }
 
 func newMux(store *downloadStore) *http.ServeMux {
@@ -69,7 +107,7 @@ func newMux(store *downloadStore) *http.ServeMux {
 		}
 		record, err := readModel(id)
 		if err != nil {
-			writeError(w, http.StatusNotFound, err)
+			writeReadModelError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, record)
@@ -80,14 +118,9 @@ func newMux(store *downloadStore) *http.ServeMux {
 			writeError(w, http.StatusBadRequest, err)
 			return
 		}
-		record, err := readModel(id)
-		if err != nil {
-			writeError(w, http.StatusNotFound, err)
-			return
-		}
 		var runtime map[string]any
 		if err := decodeJSON(w, r, &runtime); err != nil {
-			writeError(w, http.StatusBadRequest, err)
+			writeDecodeError(w, err)
 			return
 		}
 		parsed, err := parseRuntime(runtime)
@@ -95,7 +128,19 @@ func newMux(store *downloadStore) *http.ServeMux {
 			writeError(w, http.StatusBadRequest, err)
 			return
 		}
+		unlock := modelLocks.lock(id)
+		defer unlock()
+		record, err := readModel(id)
+		if err != nil {
+			writeReadModelError(w, err)
+			return
+		}
 		record.Runtime = parsed
+		record.EstimatedRAM = estimateRAMForRuntime(record.SizeBytes, ggufInfo{
+			ContextLength:   record.ContextLength,
+			EmbeddingLength: record.EmbeddingLength,
+			BlockCount:      record.BlockCount,
+		}, parsed)
 		if err := writeModel(record); err != nil {
 			writeError(w, http.StatusInternalServerError, err)
 			return
@@ -103,8 +148,19 @@ func newMux(store *downloadStore) *http.ServeMux {
 		writeJSON(w, http.StatusOK, record)
 	})
 	mux.HandleFunc("DELETE /models/{id}", func(w http.ResponseWriter, r *http.Request) {
-		if err := deleteModel(r.PathValue("id")); err != nil {
+		id := r.PathValue("id")
+		if _, err := safeModelDir(id); err != nil {
 			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		unlock := modelLocks.lock(id)
+		defer unlock()
+		if err := deleteModel(id); err != nil {
+			if errors.Is(err, errSymlinkNotAllowed) {
+				writeError(w, http.StatusBadRequest, err)
+				return
+			}
+			writeError(w, http.StatusInternalServerError, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -112,11 +168,15 @@ func newMux(store *downloadStore) *http.ServeMux {
 	mux.HandleFunc("POST /downloads", func(w http.ResponseWriter, r *http.Request) {
 		var request downloadRequest
 		if err := decodeJSON(w, r, &request); err != nil {
-			writeError(w, http.StatusBadRequest, err)
+			writeDecodeError(w, err)
 			return
 		}
 		job, err := store.start(request)
 		if err != nil {
+			if errors.Is(err, errDownloadRunning) {
+				writeError(w, http.StatusConflict, err)
+				return
+			}
 			writeError(w, http.StatusBadRequest, err)
 			return
 		}
@@ -159,7 +219,10 @@ func withAuth(next http.Handler) http.Handler {
 			return
 		}
 		got := bearerToken(r)
-		if subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
+		// Hash both values so ConstantTimeCompare does not leak token length.
+		gotHash := sha256.Sum256([]byte(got))
+		wantHash := sha256.Sum256([]byte(token))
+		if subtle.ConstantTimeCompare(gotHash[:], wantHash[:]) != 1 {
 			writeError(w, http.StatusUnauthorized, fmt.Errorf("unauthorized"))
 			return
 		}
@@ -179,7 +242,35 @@ func bearerToken(r *http.Request) string {
 func decodeJSON(w http.ResponseWriter, r *http.Request, dest any) error {
 	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBytes)
 	decoder := json.NewDecoder(r.Body)
-	return decoder.Decode(dest)
+	if err := decoder.Decode(dest); err != nil {
+		return err
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		return fmt.Errorf("unexpected trailing data")
+	}
+	return nil
+}
+
+func writeDecodeError(w http.ResponseWriter, err error) {
+	var maxBytesErr *http.MaxBytesError
+	if errors.As(err, &maxBytesErr) {
+		writeError(w, http.StatusRequestEntityTooLarge, fmt.Errorf("request body is too large"))
+		return
+	}
+	writeError(w, http.StatusBadRequest, err)
+}
+
+func writeReadModelError(w http.ResponseWriter, err error) {
+	if errors.Is(err, os.ErrNotExist) {
+		writeError(w, http.StatusNotFound, err)
+		return
+	}
+	if errors.Is(err, errSymlinkNotAllowed) {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeError(w, http.StatusInternalServerError, err)
 }
 
 func handleUpload(w http.ResponseWriter, r *http.Request) {
@@ -189,23 +280,39 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	part, err := reader.NextPart()
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err)
+	var part io.ReadCloser
+	var rawName string
+	remainingSkip := int64(maxMultipartNonFileBytes)
+	for skipped := 0; skipped <= maxMultipartNonFileParts; skipped++ {
+		next, err := reader.NextPart()
+		if err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Errorf("missing file part"))
+			return
+		}
+		if next.FileName() != "" {
+			part = next
+			rawName = next.FileName()
+			break
+		}
+		drained, err := io.Copy(io.Discard, io.LimitReader(next, remainingSkip+1))
+		if err != nil || drained > remainingSkip {
+			writeError(w, http.StatusBadRequest, fmt.Errorf("form field is too large"))
+			return
+		}
+		remainingSkip -= drained
+		_ = next.Close()
+	}
+	if part == nil {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("missing file part"))
 		return
 	}
 	defer part.Close()
-	name := filepath.Base(strings.ReplaceAll(part.FileName(), "\\", "/"))
-	if name == "." || name == ".." || name == "" || !isGGUFName(name) {
+	name := filepath.Base(strings.ReplaceAll(rawName, "\\", "/"))
+	if name == "." || name == ".." || name == "" || strings.ContainsRune(name, 0) || !isGGUFName(name) {
 		writeError(w, http.StatusBadRequest, fmt.Errorf("invalid file name"))
 		return
 	}
-	modelID := r.URL.Query().Get("model_id")
-	modelID = normalizeModelID(modelID, name)
-	if modelID == "model" && r.URL.Query().Get("model_id") == "" {
-		modelID = slugID(name)
-		modelID = normalizeModelID(modelID, name)
-	}
+	modelID := normalizeModelID(r.URL.Query().Get("model_id"), name)
 	if !modelIDPattern.MatchString(modelID) {
 		writeError(w, http.StatusBadRequest, fmt.Errorf("invalid model id"))
 		return
@@ -215,7 +322,24 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 		need = 0
 	}
 	if err := admitBytes(need); err != nil {
-		writeError(w, http.StatusInsufficientStorage, err)
+		if errors.Is(err, errFileTooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, err)
+			return
+		}
+		if errors.Is(err, errInsufficientSpace) {
+			writeError(w, http.StatusInsufficientStorage, err)
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	limit, diskLimited, err := streamLimit(r.ContentLength)
+	if err != nil {
+		if errors.Is(err, errInsufficientSpace) {
+			writeError(w, http.StatusInsufficientStorage, err)
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
 	if err := os.MkdirAll(stagingRoot(), 0o755); err != nil {
@@ -243,16 +367,26 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	written, copyErr := io.Copy(file, io.LimitReader(part, maxModelBytes+1))
+	hash := sha256.New()
+	written, copyErr := io.Copy(io.MultiWriter(file, hash), io.LimitReader(part, limit))
 	closeErr := file.Close()
 	if copyErr != nil || closeErr != nil {
 		_ = os.Remove(temporary)
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(copyErr, &maxBytesErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, errFileTooLarge)
+			return
+		}
 		writeError(w, http.StatusInternalServerError, fmt.Errorf("write upload"))
 		return
 	}
-	if written > maxModelBytes {
+	if written >= limit {
 		_ = os.Remove(temporary)
-		writeError(w, http.StatusRequestEntityTooLarge, fmt.Errorf("file is too large"))
+		if diskLimited {
+			writeError(w, http.StatusInsufficientStorage, errInsufficientSpace)
+			return
+		}
+		writeError(w, http.StatusRequestEntityTooLarge, errFileTooLarge)
 		return
 	}
 	if written == 0 {
@@ -260,6 +394,7 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, fmt.Errorf("uploaded file is empty"))
 		return
 	}
+	sum := hex.EncodeToString(hash.Sum(nil))
 	final, err := safeFilePath(staging, name)
 	if err != nil {
 		_ = os.Remove(temporary)
@@ -276,6 +411,8 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
+	unlock := modelLocks.lock(modelID)
+	defer unlock()
 	if shardPattern.MatchString(name) {
 		pending, err := pendingDir(modelID)
 		if err != nil {
@@ -307,10 +444,11 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 				})
 				return
 			}
+			_ = os.Remove(target)
 			writeError(w, http.StatusBadRequest, err)
 			return
 		}
-		record, err := finalizeDir(pending, modelID, "upload", "", "", files)
+		record, err := finalizeDirWithHashes(pending, modelID, "upload", "", "", files, map[string]string{name: sum})
 		if err != nil {
 			_ = os.Remove(target)
 			writeError(w, http.StatusBadRequest, err)
@@ -325,7 +463,7 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	record, err := finalizeDir(staging, modelID, "upload", "", "", []string{name})
+	record, err := finalizeDirWithHashes(staging, modelID, "upload", "", "", []string{name}, map[string]string{name: sum})
 	if err != nil {
 		_ = os.Remove(final)
 		writeError(w, http.StatusBadRequest, err)
@@ -343,6 +481,7 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 
 func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(value)
 }

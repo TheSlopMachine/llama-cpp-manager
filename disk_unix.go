@@ -2,7 +2,11 @@
 
 package main
 
-import "syscall"
+import (
+	"fmt"
+	"math/bits"
+	"syscall"
+)
 
 func diskUsage() (used int64, free int64, err error) {
 	used = diskUsed()
@@ -10,6 +14,12 @@ func diskUsage() (used int64, free int64, err error) {
 	if err := syscall.Statfs(modelsRoot(), &stats); err != nil {
 		return used, 0, err
 	}
-	free = int64(stats.Bavail) * int64(stats.Bsize)
-	return used, free, nil
+	if stats.Bsize <= 0 {
+		return used, 0, fmt.Errorf("invalid filesystem block size")
+	}
+	hi, lo := bits.Mul64(uint64(stats.Bavail), uint64(stats.Bsize))
+	if hi != 0 {
+		return used, saturateInt64(^uint64(0)), nil
+	}
+	return used, saturateInt64(lo), nil
 }

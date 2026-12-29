@@ -68,6 +68,79 @@ func TestInspectSampleGGUF(t *testing.T) {
 	}
 }
 
+func TestReadGGUFRejectsOversizedStringOnSmallFile(t *testing.T) {
+	buffer := bytes.NewBuffer(nil)
+	buffer.WriteString("GGUF")
+	_ = binary.Write(buffer, binary.LittleEndian, uint32(3))
+	_ = binary.Write(buffer, binary.LittleEndian, uint64(0))
+	_ = binary.Write(buffer, binary.LittleEndian, uint64(1))
+	writeString(buffer, "general.name")
+	_ = binary.Write(buffer, binary.LittleEndian, uint32(8))
+	_ = binary.Write(buffer, binary.LittleEndian, uint64(16<<20))
+	if _, err := readGGUF(bytes.NewReader(buffer.Bytes()), int64(buffer.Len())); err == nil {
+		t.Fatal("expected truncated oversized string to fail")
+	}
+}
+
+func TestReadGGUFSkipsUnknownStringAndScalarArray(t *testing.T) {
+	buffer := bytes.NewBuffer(nil)
+	buffer.WriteString("GGUF")
+	_ = binary.Write(buffer, binary.LittleEndian, uint32(2))
+	_ = binary.Write(buffer, binary.LittleEndian, uint64(0))
+	_ = binary.Write(buffer, binary.LittleEndian, uint64(4))
+	writeString(buffer, "llama.context_length")
+	_ = binary.Write(buffer, binary.LittleEndian, uint32(4))
+	_ = binary.Write(buffer, binary.LittleEndian, uint32(2048))
+	writeString(buffer, "tokenizer.chat_template")
+	_ = binary.Write(buffer, binary.LittleEndian, uint32(8))
+	writeString(buffer, "very long template that should be discarded")
+	writeString(buffer, "tokenizer.ggml.scores")
+	_ = binary.Write(buffer, binary.LittleEndian, uint32(9))
+	_ = binary.Write(buffer, binary.LittleEndian, uint32(6))
+	_ = binary.Write(buffer, binary.LittleEndian, uint64(3))
+	_ = binary.Write(buffer, binary.LittleEndian, float32(1))
+	_ = binary.Write(buffer, binary.LittleEndian, float32(2))
+	_ = binary.Write(buffer, binary.LittleEndian, float32(3))
+	writeString(buffer, "general.architecture")
+	_ = binary.Write(buffer, binary.LittleEndian, uint32(8))
+	writeString(buffer, "llama")
+
+	info, err := readGGUF(bytes.NewReader(buffer.Bytes()), int64(buffer.Len()))
+	if err != nil {
+		t.Fatalf("readGGUF v2: %v", err)
+	}
+	if info.Architecture != "llama" || info.ContextLength != 2048 {
+		t.Fatalf("info = %+v", info)
+	}
+}
+
+func TestReadGGUFRejectsInvalidAlignmentAndTruncatedArray(t *testing.T) {
+	badAlign := bytes.NewBuffer(nil)
+	badAlign.WriteString("GGUF")
+	_ = binary.Write(badAlign, binary.LittleEndian, uint32(3))
+	_ = binary.Write(badAlign, binary.LittleEndian, uint64(0))
+	_ = binary.Write(badAlign, binary.LittleEndian, uint64(1))
+	writeString(badAlign, "general.alignment")
+	_ = binary.Write(badAlign, binary.LittleEndian, uint32(4))
+	_ = binary.Write(badAlign, binary.LittleEndian, uint32(12))
+	if _, err := readGGUF(bytes.NewReader(badAlign.Bytes()), int64(badAlign.Len())); err == nil {
+		t.Fatal("expected non-power-of-two alignment to fail")
+	}
+
+	truncArr := bytes.NewBuffer(nil)
+	truncArr.WriteString("GGUF")
+	_ = binary.Write(truncArr, binary.LittleEndian, uint32(3))
+	_ = binary.Write(truncArr, binary.LittleEndian, uint64(0))
+	_ = binary.Write(truncArr, binary.LittleEndian, uint64(1))
+	writeString(truncArr, "tokenizer.ggml.scores")
+	_ = binary.Write(truncArr, binary.LittleEndian, uint32(9))
+	_ = binary.Write(truncArr, binary.LittleEndian, uint32(6))
+	_ = binary.Write(truncArr, binary.LittleEndian, uint64(100))
+	if _, err := readGGUF(bytes.NewReader(truncArr.Bytes()), int64(truncArr.Len())); err == nil {
+		t.Fatal("expected truncated scalar array to fail")
+	}
+}
+
 func metadataGGUF() []byte {
 	buffer := bytes.NewBuffer(nil)
 	buffer.WriteString("GGUF")

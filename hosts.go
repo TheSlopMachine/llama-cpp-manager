@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"strings"
 )
@@ -16,8 +17,44 @@ var exactDownloadHosts = map[string]bool{
 	"s3.eu-west-3.amazonaws.com": true,
 }
 
+var nonPublicPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("10.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("127.0.0.0/8"),
+	netip.MustParsePrefix("169.254.0.0/16"),
+	netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("192.168.0.0/16"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("198.51.100.0/24"),
+	netip.MustParsePrefix("203.0.113.0/24"),
+	netip.MustParsePrefix("224.0.0.0/4"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("::/128"),
+	netip.MustParsePrefix("::1/128"),
+	netip.MustParsePrefix("64:ff9b::/96"),
+	netip.MustParsePrefix("64:ff9b:1::/48"),
+	netip.MustParsePrefix("100::/64"),
+	netip.MustParsePrefix("2001:db8::/32"),
+	netip.MustParsePrefix("2002::/16"),
+	netip.MustParsePrefix("fc00::/7"),
+	netip.MustParsePrefix("fe80::/10"),
+	netip.MustParsePrefix("ff00::/8"),
+}
+
+func normalizeHost(host string) string {
+	host = strings.ToLower(host)
+	host = strings.TrimSuffix(host, ".")
+	if host == "" || strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") || strings.Contains(host, "..") {
+		return ""
+	}
+	return host
+}
+
 func hostAllowed(host string, extra []string) bool {
-	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	host = normalizeHost(host)
 	if host == "" {
 		return false
 	}
@@ -28,7 +65,7 @@ func hostAllowed(host string, extra []string) bool {
 		return true
 	}
 	for _, allowed := range extra {
-		if strings.EqualFold(host, allowed) {
+		if normalized := normalizeHost(allowed); normalized != "" && normalized == host {
 			return true
 		}
 	}
@@ -36,7 +73,10 @@ func hostAllowed(host string, extra []string) bool {
 }
 
 func isHuggingFaceHost(host string) bool {
-	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	host = normalizeHost(host)
+	if host == "" {
+		return false
+	}
 	return host == "huggingface.co" || host == "hf.co" ||
 		strings.HasSuffix(host, ".huggingface.co") || strings.HasSuffix(host, ".hf.co")
 }
@@ -45,41 +85,53 @@ func isPublicIP(ip net.IP) bool {
 	if ip == nil {
 		return false
 	}
-	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
-		ip.IsMulticast() || ip.IsUnspecified() {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
 		return false
 	}
-	if v4 := ip.To4(); v4 != nil {
-		if v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
-			return false
-		}
-		if v4[0] == 0 {
+	addr = addr.Unmap()
+	if !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.Zone() != "" {
+		return false
+	}
+	for _, prefix := range nonPublicPrefixes {
+		if prefix.Contains(addr) {
 			return false
 		}
 	}
 	return true
 }
 
+func resolvePublicIPs(host string) ([]net.IP, error) {
+	if literal := net.ParseIP(host); literal != nil {
+		if !isPublicIP(literal) {
+			return nil, fmt.Errorf("download host resolved to a private address")
+		}
+		return []net.IP{literal}, nil
+	}
+	ips, err := lookupIP(host)
+	if err != nil {
+		return nil, fmt.Errorf("resolve download host: %w", err)
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("download host has no addresses")
+	}
+	for _, ip := range ips {
+		if !isPublicIP(ip) {
+			return nil, fmt.Errorf("download host resolved to a private address")
+		}
+	}
+	return ips, nil
+}
+
 func checkPublicHost(host string, allowPrivate bool) error {
 	if allowPrivate {
 		return nil
 	}
-	ips, err := lookupIP(host)
-	if err != nil {
-		return fmt.Errorf("resolve download host: %w", err)
-	}
-	if len(ips) == 0 {
-		return fmt.Errorf("download host has no addresses")
-	}
-	for _, ip := range ips {
-		if !isPublicIP(ip) {
-			return fmt.Errorf("download host resolved to a private address")
-		}
-	}
-	return nil
+	_, err := resolvePublicIPs(host)
+	return err
 }
 
-func checkDownloadURL(raw string, extraHosts []string, allowPrivate bool) (*url.URL, error) {
+func parseAllowedDownloadURL(raw string, extraHosts []string, allowPrivate bool) (*url.URL, error) {
 	parsed, err := url.Parse(raw)
 	if err != nil {
 		return nil, fmt.Errorf("invalid download URL")
@@ -87,11 +139,25 @@ func checkDownloadURL(raw string, extraHosts []string, allowPrivate bool) (*url.
 	if parsed.Scheme != "https" {
 		return nil, fmt.Errorf("download URL must use https")
 	}
+	if parsed.User != nil {
+		return nil, fmt.Errorf("download URL must not include credentials")
+	}
 	host := parsed.Hostname()
 	if host == "" || !hostAllowed(host, extraHosts) {
 		return nil, fmt.Errorf("download host is not allowed")
 	}
-	if err := checkPublicHost(host, allowPrivate); err != nil {
+	if port := parsed.Port(); !allowPrivate && port != "" && port != "443" {
+		return nil, fmt.Errorf("download port is not allowed")
+	}
+	return parsed, nil
+}
+
+func checkDownloadURL(raw string, extraHosts []string, allowPrivate bool) (*url.URL, error) {
+	parsed, err := parseAllowedDownloadURL(raw, extraHosts, allowPrivate)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkPublicHost(parsed.Hostname(), allowPrivate); err != nil {
 		return nil, err
 	}
 	return parsed, nil
@@ -102,12 +168,16 @@ func filenameFromURL(raw string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("invalid download URL")
 	}
-	name := parsed.Path
+	name := parsed.EscapedPath()
 	if i := strings.LastIndex(name, "/"); i >= 0 {
 		name = name[i+1:]
 	}
-	if name == "" || name == "." || name == ".." {
+	unescaped, err := url.PathUnescape(name)
+	if err != nil {
 		return "", fmt.Errorf("invalid file name")
 	}
-	return name, nil
+	if unescaped == "" || unescaped == "." || unescaped == ".." || strings.ContainsAny(unescaped, "/\\\x00") {
+		return "", fmt.Errorf("invalid file name")
+	}
+	return unescaped, nil
 }

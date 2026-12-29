@@ -171,6 +171,11 @@ func parseRuntime(raw map[string]any) (map[string]any, error) {
 			return nil, fmt.Errorf("unknown runtime key %q", key)
 		}
 	}
+	batch, hasBatch := out["batch"].(int)
+	ubatch, hasUbatch := out["ubatch"].(int)
+	if hasBatch && hasUbatch && ubatch > batch {
+		return nil, fmt.Errorf("ubatch cannot exceed batch")
+	}
 	return out, nil
 }
 
@@ -188,6 +193,9 @@ func jsonFloat(value any, min, max float64) (float64, error) {
 	}
 	if math.IsNaN(n) || math.IsInf(n, 0) || n < min || n > max {
 		return 0, fmt.Errorf("invalid number")
+	}
+	if n == 0 {
+		n = 0
 	}
 	return n, nil
 }
@@ -214,7 +222,7 @@ func jsonInt(value any, min, max int) (int, error) {
 	var n int64
 	switch typed := value.(type) {
 	case float64:
-		if typed != math.Trunc(typed) || typed < float64(min) || typed > float64(max) {
+		if math.IsNaN(typed) || math.IsInf(typed, 0) || typed != math.Trunc(typed) || typed < float64(min) || typed > float64(max) {
 			return 0, fmt.Errorf("invalid integer")
 		}
 		n = int64(typed)

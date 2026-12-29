@@ -1,16 +1,20 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -18,7 +22,13 @@ import (
 
 const (
 	maxDownloadFiles = 256
+	maxDownloadJobs  = 128
 	jobTTL           = time.Hour
+)
+
+var (
+	errDownloadRunning = errString("a download is already running")
+	sha256Pattern      = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 )
 
 type downloadFile struct {
@@ -59,10 +69,38 @@ type downloadStore struct {
 	jobs   map[string]*downloadJob
 	next   int
 	policy downloadPolicy
+	ctx    context.Context
+	wg     sync.WaitGroup
 }
 
 func newDownloadStore() *downloadStore {
-	return &downloadStore{jobs: map[string]*downloadJob{}}
+	return newDownloadStoreWithContext(context.Background())
+}
+
+func newDownloadStoreWithContext(ctx context.Context) *downloadStore {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return &downloadStore{jobs: map[string]*downloadJob{}, ctx: ctx}
+}
+
+func (store *downloadStore) context() context.Context {
+	if store.ctx == nil {
+		return context.Background()
+	}
+	return store.ctx
+}
+
+func (store *downloadStore) wait(timeout time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		store.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(timeout):
+	}
 }
 
 func (store *downloadStore) expireLocked() {
@@ -71,6 +109,23 @@ func (store *downloadStore) expireLocked() {
 		if job.State != "running" && !job.finishedAt.IsZero() && job.finishedAt.Before(cutoff) {
 			delete(store.jobs, id)
 		}
+	}
+	for len(store.jobs) > maxDownloadJobs {
+		var oldestID string
+		var oldestTime time.Time
+		for id, job := range store.jobs {
+			if job.State == "running" {
+				continue
+			}
+			if oldestID == "" || job.finishedAt.Before(oldestTime) {
+				oldestID = id
+				oldestTime = job.finishedAt
+			}
+		}
+		if oldestID == "" {
+			break
+		}
+		delete(store.jobs, oldestID)
 	}
 }
 
@@ -91,14 +146,18 @@ func (store *downloadStore) start(request downloadRequest) (*downloadJob, error)
 	store.expireLocked()
 	if store.runningLocked() {
 		store.mutex.Unlock()
-		return nil, fmt.Errorf("a download is already running")
+		return nil, errDownloadRunning
 	}
 	store.next++
 	job := &downloadJob{ID: fmt.Sprintf("dl-%d", store.next), State: "running", ModelID: request.ModelID}
 	store.jobs[job.ID] = job
 	copied := *job
+	store.wg.Add(1)
 	store.mutex.Unlock()
-	go store.run(job, request)
+	go func() {
+		defer store.wg.Done()
+		store.run(job, request)
+	}()
 	return &copied, nil
 }
 
@@ -129,12 +188,8 @@ func (store *downloadStore) validateDownloadRequest(request *downloadRequest) er
 		if request.URL == "" {
 			return fmt.Errorf("missing download URL")
 		}
-		parsed, err := url.Parse(request.URL)
-		if err != nil || parsed.Scheme != "https" {
-			return fmt.Errorf("download URL must use https")
-		}
-		if !hostAllowed(parsed.Hostname(), store.policy.extraHosts) {
-			return fmt.Errorf("download host is not allowed")
+		if _, err := parseAllowedDownloadURL(request.URL, store.policy.extraHosts, store.policy.allowPrivate); err != nil {
+			return err
 		}
 		name, err := filenameFromURL(request.URL)
 		if err != nil {
@@ -143,13 +198,16 @@ func (store *downloadStore) validateDownloadRequest(request *downloadRequest) er
 		if !isGGUFName(name) {
 			return fmt.Errorf("file is not a GGUF model")
 		}
-		if request.ModelID == "" {
-			request.ModelID = normalizeModelID("", name)
-		} else {
-			request.ModelID = normalizeModelID(request.ModelID, name)
+		if strings.HasPrefix(strings.ToLower(name), "mmproj") {
+			return fmt.Errorf("no GGUF weights found")
 		}
+		request.ModelID = normalizeModelID(request.ModelID, name)
 	case "huggingface":
 		if !repoPattern.MatchString(request.Repo) {
+			return fmt.Errorf("invalid repository")
+		}
+		repoParts := strings.Split(request.Repo, "/")
+		if repoParts[1] == "." || repoParts[1] == ".." {
 			return fmt.Errorf("invalid repository")
 		}
 		if !commitPattern.MatchString(request.Commit) {
@@ -162,6 +220,9 @@ func (store *downloadStore) validateDownloadRequest(request *downloadRequest) er
 			return fmt.Errorf("too many files")
 		}
 		first := ""
+		seenNames := map[string]bool{}
+		baseNames := make([]string, 0, len(request.Files))
+		hasWeights := false
 		for _, file := range request.Files {
 			if err := validateRepoPath(file.Path); err != nil {
 				return err
@@ -170,24 +231,37 @@ func (store *downloadStore) validateDownloadRequest(request *downloadRequest) er
 			if !isGGUFName(name) {
 				return fmt.Errorf("file is not a GGUF model")
 			}
-			if first == "" {
+			if _, err := safeFilePath(stagingRoot(), name); err != nil {
+				return err
+			}
+			lowerName := strings.ToLower(name)
+			if seenNames[lowerName] {
+				return fmt.Errorf("duplicate file name")
+			}
+			seenNames[lowerName] = true
+			baseNames = append(baseNames, name)
+			if !strings.HasPrefix(lowerName, "mmproj") {
+				hasWeights = true
+			}
+			if file.SHA256 != "" && !sha256Pattern.MatchString(file.SHA256) {
+				return fmt.Errorf("invalid checksum")
+			}
+			if first == "" && !strings.HasPrefix(lowerName, "mmproj") {
 				first = name
 			}
 			if file.URL != "" {
-				parsed, err := url.Parse(file.URL)
-				if err != nil || parsed.Scheme != "https" {
-					return fmt.Errorf("download URL must use https")
-				}
-				if !hostAllowed(parsed.Hostname(), store.policy.extraHosts) {
-					return fmt.Errorf("download host is not allowed")
+				if _, err := parseAllowedDownloadURL(file.URL, store.policy.extraHosts, store.policy.allowPrivate); err != nil {
+					return err
 				}
 			}
 		}
-		if request.ModelID == "" {
-			request.ModelID = normalizeModelID("", first)
-		} else {
-			request.ModelID = normalizeModelID(request.ModelID, first)
+		if !hasWeights {
+			return fmt.Errorf("no GGUF weights found")
 		}
+		if err := checkShardSets(baseNames); err != nil {
+			return err
+		}
+		request.ModelID = normalizeModelID(request.ModelID, first)
 	default:
 		return fmt.Errorf("unknown download source")
 	}
@@ -198,7 +272,7 @@ func (store *downloadStore) validateDownloadRequest(request *downloadRequest) er
 }
 
 func validateRepoPath(filePath string) error {
-	if filePath == "" || strings.Contains(filePath, "\\") || strings.HasPrefix(filePath, "/") {
+	if filePath == "" || strings.Contains(filePath, "\\") || strings.ContainsRune(filePath, 0) || strings.HasPrefix(filePath, "/") {
 		return fmt.Errorf("invalid file name")
 	}
 	for _, part := range strings.Split(filePath, "/") {
@@ -226,6 +300,34 @@ func hfResolveURL(repo, commit, filePath string) (string, error) {
 func (store *downloadStore) httpClient() *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.ResponseHeaderTimeout = 30 * time.Second
+	// Disable proxy env vars so DialContext validates and pins the actual target IP.
+	transport.Proxy = nil
+	dialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		if store.policy.allowPrivate {
+			return dialer.DialContext(ctx, network, addr)
+		}
+		if port != "443" {
+			return nil, fmt.Errorf("download port is not allowed")
+		}
+		ips, err := resolvePublicIPs(host)
+		if err != nil {
+			return nil, err
+		}
+		var lastErr error
+		for _, ip := range ips {
+			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+		}
+		return nil, lastErr
+	}
 	if store.policy.skipTLSVerify {
 		if transport.TLSClientConfig == nil {
 			transport.TLSClientConfig = &tls.Config{}
@@ -239,13 +341,11 @@ func (store *downloadStore) httpClient() *http.Client {
 			if len(via) >= 10 {
 				return fmt.Errorf("too many redirects")
 			}
-			if _, err := checkDownloadURL(req.URL.String(), store.policy.extraHosts, store.policy.allowPrivate); err != nil {
+			// DialContext resolves and validates IPs on every new connection, so skip a duplicate DNS lookup here.
+			if _, err := parseAllowedDownloadURL(req.URL.String(), store.policy.extraHosts, store.policy.allowPrivate); err != nil {
 				return err
 			}
-			if len(via) > 0 && isHuggingFaceHost(via[0].URL.Hostname()) && !isHuggingFaceHost(req.URL.Hostname()) {
-				req.Header.Del("Authorization")
-			}
-			if len(via) > 0 && !isHuggingFaceHost(req.URL.Hostname()) {
+			if !isHuggingFaceHost(req.URL.Hostname()) {
 				req.Header.Del("Authorization")
 			}
 			return nil
@@ -267,6 +367,12 @@ func (store *downloadStore) run(job *downloadJob, request downloadRequest) {
 	defer func() {
 		store.mutex.Lock()
 		state := job.State
+		if state == "running" {
+			job.State = "error"
+			job.Error = "download aborted"
+			job.finishedAt = time.Now()
+		}
+		state = job.State
 		store.mutex.Unlock()
 		if state != "done" {
 			_ = os.RemoveAll(staging)
@@ -286,7 +392,8 @@ func (store *downloadStore) run(job *downloadJob, request downloadRequest) {
 		return
 	}
 	client := store.httpClient()
-	names := []string{}
+	names := make([]string, 0, len(files))
+	hashes := make(map[string]string, len(files))
 	for _, file := range files {
 		name := path.Base(file.Path)
 		dest, err := safeFilePath(staging, name)
@@ -305,7 +412,8 @@ func (store *downloadStore) run(job *downloadJob, request downloadRequest) {
 		store.mutex.Lock()
 		job.FileName = name
 		store.mutex.Unlock()
-		if err := store.downloadFileTo(client, rawURL, request.Token, dest, file.SHA256, job); err != nil {
+		sum, err := store.downloadFileTo(client, rawURL, request.Token, dest, file.SHA256, job)
+		if err != nil {
 			store.fail(job, err)
 			return
 		}
@@ -316,16 +424,15 @@ func (store *downloadStore) run(job *downloadJob, request downloadRequest) {
 			}
 		}
 		names = append(names, name)
+		hashes[name] = sum
 	}
 	if err := checkShardSets(names); err != nil {
 		store.fail(job, err)
 		return
 	}
-	source := request.Source
-	if source == "" {
-		source = "huggingface"
-	}
-	if _, err := finalizeDir(staging, request.ModelID, source, request.Repo, request.Commit, names); err != nil {
+	unlock := modelLocks.lock(request.ModelID)
+	defer unlock()
+	if _, err := finalizeDirWithHashes(staging, request.ModelID, request.Source, request.Repo, request.Commit, names, hashes); err != nil {
 		store.fail(job, err)
 		return
 	}
@@ -347,40 +454,57 @@ func (store *downloadStore) fail(job *downloadJob, err error) {
 	store.mutex.Unlock()
 }
 
-func (store *downloadStore) downloadFileTo(client *http.Client, rawURL, token, dest, expect string, job *downloadJob) error {
-	if _, err := checkDownloadURL(rawURL, store.policy.extraHosts, store.policy.allowPrivate); err != nil {
-		return err
+func sanitizeRequestError(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil {
+		return urlErr.Err
 	}
-	request, err := http.NewRequest(http.MethodGet, rawURL, nil)
+	return err
+}
+
+func (store *downloadStore) downloadFileTo(client *http.Client, rawURL, token, dest, expect string, job *downloadJob) (string, error) {
+	parsed, err := checkDownloadURL(rawURL, store.policy.extraHosts, store.policy.allowPrivate)
 	if err != nil {
-		return err
+		return "", err
 	}
-	if token != "" {
+	request, err := http.NewRequestWithContext(store.context(), http.MethodGet, rawURL, nil)
+	if err != nil {
+		return "", err
+	}
+	request.Header.Set("Accept-Encoding", "identity")
+	if token != "" && isHuggingFaceHost(parsed.Hostname()) {
 		request.Header.Set("Authorization", "Bearer "+token)
 	}
 	response, err := client.Do(request)
 	if err != nil {
-		return err
+		return "", sanitizeRequestError(err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
-		return fmt.Errorf("Hugging Face refused the download")
+		if isHuggingFaceHost(response.Request.URL.Hostname()) {
+			return "", fmt.Errorf("Hugging Face refused the download")
+		}
+		return "", fmt.Errorf("download refused")
 	}
 	if response.StatusCode == http.StatusNotFound {
-		return fmt.Errorf("file not found")
+		return "", fmt.Errorf("file not found")
 	}
 	if response.StatusCode < 200 || response.StatusCode > 299 {
-		return fmt.Errorf("download failed with status %d", response.StatusCode)
+		return "", fmt.Errorf("download failed with status %d", response.StatusCode)
 	}
 	if response.ContentLength > maxModelBytes {
-		return fmt.Errorf("file is too large")
+		return "", errFileTooLarge
 	}
 	need := response.ContentLength
 	if need < 0 {
 		need = 0
 	}
 	if err := admitBytes(need); err != nil {
-		return err
+		return "", err
+	}
+	limit, diskLimited, err := streamLimit(response.ContentLength)
+	if err != nil {
+		return "", err
 	}
 	if response.ContentLength > 0 {
 		store.mutex.Lock()
@@ -390,52 +514,44 @@ func (store *downloadStore) downloadFileTo(client *http.Client, rawURL, token, d
 	temporary := dest + ".part"
 	file, err := os.Create(temporary)
 	if err != nil {
-		return err
+		return "", err
 	}
 	hash := sha256.New()
-	limit := int64(maxModelBytes) + 1
-	if response.ContentLength < 0 {
-		_, free, diskErr := getDiskUsage()
-		if diskErr != nil {
-			_ = file.Close()
-			_ = os.Remove(temporary)
-			return diskErr
-		}
-		if free > diskMarginBytes {
-			remain := free - diskMarginBytes
-			if remain < limit {
-				limit = remain + 1
-			}
-		}
-	}
 	written, err := io.Copy(io.MultiWriter(file, hash, progressWriter{job: job, store: store}), io.LimitReader(response.Body, limit))
 	closeErr := file.Close()
 	if err != nil {
 		_ = os.Remove(temporary)
-		return err
+		return "", err
 	}
 	if closeErr != nil {
 		_ = os.Remove(temporary)
-		return closeErr
+		return "", closeErr
 	}
-	if written > maxModelBytes {
+	if written >= limit {
 		_ = os.Remove(temporary)
-		return fmt.Errorf("file is too large")
+		if diskLimited {
+			return "", errInsufficientSpace
+		}
+		return "", errFileTooLarge
+	}
+	if response.ContentLength >= 0 && written != response.ContentLength {
+		_ = os.Remove(temporary)
+		return "", fmt.Errorf("download truncated")
 	}
 	sum := hex.EncodeToString(hash.Sum(nil))
 	if expect != "" && !strings.EqualFold(expect, sum) {
 		_ = os.Remove(temporary)
-		return fmt.Errorf("checksum mismatch")
+		return "", fmt.Errorf("checksum mismatch")
 	}
 	if written == 0 {
 		_ = os.Remove(temporary)
-		return fmt.Errorf("downloaded file is empty")
+		return "", fmt.Errorf("downloaded file is empty")
 	}
 	if err := os.Rename(temporary, dest); err != nil {
 		_ = os.Remove(temporary)
-		return err
+		return "", err
 	}
-	return nil
+	return sum, nil
 }
 
 type progressWriter struct {

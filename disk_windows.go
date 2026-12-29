@@ -28,5 +28,5 @@ func diskUsage() (used int64, free int64, err error) {
 		}
 		return used, 0, syscall.EINVAL
 	}
-	return used, int64(freeBytesAvailable), nil
+	return used, saturateInt64(freeBytesAvailable), nil
 }
