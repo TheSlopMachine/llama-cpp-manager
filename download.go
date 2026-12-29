@@ -29,6 +29,7 @@ const (
 var (
 	errDownloadRunning = errString("a download is already running")
 	sha256Pattern      = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+	envProxy           = http.ProxyFromEnvironment
 )
 
 type downloadFile struct {
@@ -60,8 +61,22 @@ type downloadJob struct {
 
 type downloadPolicy struct {
 	allowPrivate  bool
+	allowAnyHost  bool
+	useProxy      bool
 	extraHosts    []string
 	skipTLSVerify bool
+}
+
+func isEnvEnabled(name string) bool {
+	value := strings.ToLower(strings.TrimSpace(os.Getenv(name)))
+	return value == "1" || value == "true" || value == "yes"
+}
+
+func policyFromEnv() downloadPolicy {
+	return downloadPolicy{
+		allowAnyHost: isEnvEnabled("LLAMA_MANAGER_ALLOW_ANY_HOST"),
+		useProxy:     isEnvEnabled("LLAMA_MANAGER_USE_PROXY"),
+	}
 }
 
 type downloadStore struct {
@@ -188,7 +203,7 @@ func (store *downloadStore) validateDownloadRequest(request *downloadRequest) er
 		if request.URL == "" {
 			return fmt.Errorf("missing download URL")
 		}
-		if _, err := parseAllowedDownloadURL(request.URL, store.policy.extraHosts, store.policy.allowPrivate); err != nil {
+		if _, err := parseAllowedDownloadURLWithPolicy(request.URL, store.policy); err != nil {
 			return err
 		}
 		name, err := filenameFromURL(request.URL)
@@ -250,7 +265,7 @@ func (store *downloadStore) validateDownloadRequest(request *downloadRequest) er
 				first = name
 			}
 			if file.URL != "" {
-				if _, err := parseAllowedDownloadURL(file.URL, store.policy.extraHosts, store.policy.allowPrivate); err != nil {
+				if _, err := parseAllowedDownloadURLWithPolicy(file.URL, store.policy); err != nil {
 					return err
 				}
 			}
@@ -297,36 +312,55 @@ func hfResolveURL(repo, commit, filePath string) (string, error) {
 		"/resolve/" + commit + "/" + strings.Join(escaped, "/"), nil
 }
 
-func (store *downloadStore) httpClient() *http.Client {
+func (store *downloadStore) proxyForURL(rawURL string) (*url.URL, error) {
+	if !store.policy.useProxy {
+		return nil, nil
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid download URL")
+	}
+	return envProxy(&http.Request{URL: parsed})
+}
+
+func (store *downloadStore) newHTTPClient(proxyURL *url.URL) *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.ResponseHeaderTimeout = 30 * time.Second
-	// Disable proxy env vars so DialContext validates and pins the actual target IP.
-	transport.Proxy = nil
 	dialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
-	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(addr)
-		if err != nil {
-			return nil, err
-		}
-		if store.policy.allowPrivate {
-			return dialer.DialContext(ctx, network, addr)
-		}
-		if port != "443" {
-			return nil, fmt.Errorf("download port is not allowed")
-		}
-		ips, err := resolvePublicIPs(host)
-		if err != nil {
-			return nil, err
-		}
-		var lastErr error
-		for _, ip := range ips {
-			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-			if dialErr == nil {
-				return conn, nil
+	if proxyURL != nil {
+		// Pin every request and redirect through the explicit proxy URL so the
+		// trusted router proxy enforces allow-list and public-IP checks (and
+		// Fake-IP DNS answers in 198.18.0.0/15 do not break downloads).
+		transport.Proxy = http.ProxyURL(proxyURL)
+		transport.DialContext = dialer.DialContext
+	} else {
+		// Disable proxy env vars so DialContext validates and pins the actual target IP.
+		transport.Proxy = nil
+		transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
 			}
-			lastErr = dialErr
+			if store.policy.allowPrivate {
+				return dialer.DialContext(ctx, network, addr)
+			}
+			if port != "443" {
+				return nil, fmt.Errorf("download port is not allowed")
+			}
+			ips, err := resolvePublicIPs(host)
+			if err != nil {
+				return nil, err
+			}
+			var lastErr error
+			for _, ip := range ips {
+				conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+				if dialErr == nil {
+					return conn, nil
+				}
+				lastErr = dialErr
+			}
+			return nil, lastErr
 		}
-		return nil, lastErr
 	}
 	if store.policy.skipTLSVerify {
 		if transport.TLSClientConfig == nil {
@@ -341,8 +375,8 @@ func (store *downloadStore) httpClient() *http.Client {
 			if len(via) >= 10 {
 				return fmt.Errorf("too many redirects")
 			}
-			// DialContext resolves and validates IPs on every new connection, so skip a duplicate DNS lookup here.
-			if _, err := parseAllowedDownloadURL(req.URL.String(), store.policy.extraHosts, store.policy.allowPrivate); err != nil {
+			// DialContext (or the trusted proxy) validates IPs on every new connection.
+			if _, err := parseAllowedDownloadURLWithPolicy(req.URL.String(), store.policy); err != nil {
 				return err
 			}
 			if !isHuggingFaceHost(req.URL.Hostname()) {
@@ -351,6 +385,10 @@ func (store *downloadStore) httpClient() *http.Client {
 			return nil
 		},
 	}
+}
+
+func (store *downloadStore) httpClient() *http.Client {
+	return store.newHTTPClient(nil)
 }
 
 func (store *downloadStore) run(job *downloadJob, request downloadRequest) {
@@ -463,9 +501,22 @@ func sanitizeRequestError(err error) error {
 }
 
 func (store *downloadStore) downloadFileTo(client *http.Client, rawURL, token, dest, expect string, job *downloadJob) (string, error) {
-	parsed, err := checkDownloadURL(rawURL, store.policy.extraHosts, store.policy.allowPrivate)
+	parsed, err := parseAllowedDownloadURLWithPolicy(rawURL, store.policy)
 	if err != nil {
 		return "", err
+	}
+	proxyURL, err := store.proxyForURL(rawURL)
+	if err != nil {
+		return "", err
+	}
+	requestClient := client
+	if proxyURL != nil {
+		requestClient = store.newHTTPClient(proxyURL)
+		defer requestClient.CloseIdleConnections()
+	} else {
+		if err := checkPublicHost(parsed.Hostname(), store.policy.allowPrivate); err != nil {
+			return "", err
+		}
 	}
 	request, err := http.NewRequestWithContext(store.context(), http.MethodGet, rawURL, nil)
 	if err != nil {
@@ -475,7 +526,7 @@ func (store *downloadStore) downloadFileTo(client *http.Client, rawURL, token, d
 	if token != "" && isHuggingFaceHost(parsed.Hostname()) {
 		request.Header.Set("Authorization", "Bearer "+token)
 	}
-	response, err := client.Do(request)
+	response, err := requestClient.Do(request)
 	if err != nil {
 		return "", sanitizeRequestError(err)
 	}

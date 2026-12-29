@@ -72,6 +72,22 @@ func hostAllowed(host string, extra []string) bool {
 	return false
 }
 
+func isLocalHostname(host string) bool {
+	host = normalizeHost(host)
+	if host == "" {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	for _, suffix := range []string{".localhost", ".local", ".internal", ".lan", ".home.arpa"} {
+		if strings.HasSuffix(host, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
 func isHuggingFaceHost(host string) bool {
 	host = normalizeHost(host)
 	if host == "" {
@@ -131,7 +147,7 @@ func checkPublicHost(host string, allowPrivate bool) error {
 	return err
 }
 
-func parseAllowedDownloadURL(raw string, extraHosts []string, allowPrivate bool) (*url.URL, error) {
+func parseAllowedDownloadURLWithPolicy(raw string, policy downloadPolicy) (*url.URL, error) {
 	parsed, err := url.Parse(raw)
 	if err != nil {
 		return nil, fmt.Errorf("invalid download URL")
@@ -142,25 +158,52 @@ func parseAllowedDownloadURL(raw string, extraHosts []string, allowPrivate bool)
 	if parsed.User != nil {
 		return nil, fmt.Errorf("download URL must not include credentials")
 	}
-	host := parsed.Hostname()
-	if host == "" || !hostAllowed(host, extraHosts) {
+	host := normalizeHost(parsed.Hostname())
+	if host == "" {
 		return nil, fmt.Errorf("download host is not allowed")
 	}
-	if port := parsed.Port(); !allowPrivate && port != "" && port != "443" {
+	if policy.allowAnyHost {
+		if !policy.allowPrivate {
+			if literal := net.ParseIP(host); literal != nil {
+				if !isPublicIP(literal) {
+					return nil, fmt.Errorf("download host resolved to a private address")
+				}
+			} else if isLocalHostname(host) {
+				return nil, fmt.Errorf("download host resolved to a private address")
+			}
+		}
+	} else if !hostAllowed(host, policy.extraHosts) {
+		return nil, fmt.Errorf("download host is not allowed")
+	}
+	if port := parsed.Port(); !policy.allowPrivate && port != "" && port != "443" {
 		return nil, fmt.Errorf("download port is not allowed")
 	}
 	return parsed, nil
 }
 
-func checkDownloadURL(raw string, extraHosts []string, allowPrivate bool) (*url.URL, error) {
-	parsed, err := parseAllowedDownloadURL(raw, extraHosts, allowPrivate)
+func parseAllowedDownloadURL(raw string, extraHosts []string, allowPrivate bool) (*url.URL, error) {
+	return parseAllowedDownloadURLWithPolicy(raw, downloadPolicy{
+		extraHosts:   extraHosts,
+		allowPrivate: allowPrivate,
+	})
+}
+
+func checkDownloadURLWithPolicy(raw string, policy downloadPolicy) (*url.URL, error) {
+	parsed, err := parseAllowedDownloadURLWithPolicy(raw, policy)
 	if err != nil {
 		return nil, err
 	}
-	if err := checkPublicHost(parsed.Hostname(), allowPrivate); err != nil {
+	if err := checkPublicHost(parsed.Hostname(), policy.allowPrivate); err != nil {
 		return nil, err
 	}
 	return parsed, nil
+}
+
+func checkDownloadURL(raw string, extraHosts []string, allowPrivate bool) (*url.URL, error) {
+	return checkDownloadURLWithPolicy(raw, downloadPolicy{
+		extraHosts:   extraHosts,
+		allowPrivate: allowPrivate,
+	})
 }
 
 func filenameFromURL(raw string) (string, error) {

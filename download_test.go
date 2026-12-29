@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -380,5 +381,140 @@ func TestDownloadStoreCapsFinishedJobs(t *testing.T) {
 	store.mutex.Unlock()
 	if count != maxDownloadJobs {
 		t.Fatalf("jobs len = %d, want %d", count, maxDownloadJobs)
+	}
+}
+
+func TestAllowAnyHostPolicy(t *testing.T) {
+	policy := downloadPolicy{allowAnyHost: true}
+	allowed := []string{
+		"https://models.example.com/model.gguf",
+		"https://cdn.other.org:443/model.gguf",
+		"https://1.1.1.1/model.gguf",
+		"https://[2606:4700:4700::1111]/model.gguf",
+	}
+	for _, raw := range allowed {
+		if _, err := parseAllowedDownloadURLWithPolicy(raw, policy); err != nil {
+			t.Fatalf("expected %s to be allowed: %v", raw, err)
+		}
+	}
+	blocked := []string{
+		"http://models.example.com/model.gguf",
+		"https://models.example.com:8443/model.gguf",
+		"https://user:pass@models.example.com/model.gguf",
+		"https://localhost/model.gguf",
+		"https://app.localhost/model.gguf",
+		"https://nas.local/model.gguf",
+		"https://svc.internal/model.gguf",
+		"https://router.lan/model.gguf",
+		"https://box.home.arpa/model.gguf",
+		"https://127.0.0.1/model.gguf",
+		"https://10.0.0.1/model.gguf",
+		"https://192.168.1.1/model.gguf",
+		"https://198.18.0.10/model.gguf",
+		"https://[::1]/model.gguf",
+	}
+	for _, raw := range blocked {
+		if _, err := parseAllowedDownloadURLWithPolicy(raw, policy); err == nil {
+			t.Fatalf("expected %s to be blocked", raw)
+		}
+	}
+	// Default strict behavior remains unchanged when allowAnyHost is false.
+	if _, err := parseAllowedDownloadURLWithPolicy("https://models.example.com/model.gguf", downloadPolicy{}); err == nil {
+		t.Fatal("expected arbitrary host to be blocked by default")
+	}
+}
+
+func TestPolicyFromEnv(t *testing.T) {
+	t.Setenv("LLAMA_MANAGER_USE_PROXY", "")
+	t.Setenv("LLAMA_MANAGER_ALLOW_ANY_HOST", "")
+	if p := policyFromEnv(); p.useProxy || p.allowAnyHost {
+		t.Fatalf("expected defaults false, got %+v", p)
+	}
+	t.Setenv("LLAMA_MANAGER_USE_PROXY", "1")
+	t.Setenv("LLAMA_MANAGER_ALLOW_ANY_HOST", "true")
+	if p := policyFromEnv(); !p.useProxy || !p.allowAnyHost {
+		t.Fatalf("expected both flags true, got %+v", p)
+	}
+}
+
+func TestDownloadViaProxyHandlesFakeIPAndChecksAuthRedirect(t *testing.T) {
+	withModelsDir(t)
+	original := lookupIP
+	// Simulate dockergateway Fake-IP DNS returning 198.18.0.10 for any external host.
+	lookupIP = func(host string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("198.18.0.10")}, nil
+	}
+	t.Cleanup(func() { lookupIP = original })
+
+	var targetAuth string
+	target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetAuth = r.Header.Get("Authorization")
+		_, _ = w.Write(tensorGGUF(true))
+	}))
+	t.Cleanup(target.Close)
+	targetAddr := target.Listener.Addr().String()
+
+	var proxyHit bool
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			http.Error(w, "CONNECT only", http.StatusBadRequest)
+			return
+		}
+		proxyHit = true
+		upstream, err := net.DialTimeout("tcp", targetAddr, 5*time.Second)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		hijacker, ok := w.(http.Hijacker)
+		if !ok {
+			upstream.Close()
+			http.Error(w, "no hijack", http.StatusInternalServerError)
+			return
+		}
+		conn, _, err := hijacker.Hijack()
+		if err != nil {
+			upstream.Close()
+			return
+		}
+		_, _ = io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+		go func() {
+			defer upstream.Close()
+			defer conn.Close()
+			_, _ = io.Copy(upstream, conn)
+		}()
+		go func() {
+			defer upstream.Close()
+			defer conn.Close()
+			_, _ = io.Copy(conn, upstream)
+		}()
+	}))
+	t.Cleanup(proxy.Close)
+
+	proxyURL, err := url.Parse(proxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	originalProxy := envProxy
+	envProxy = func(_ *http.Request) (*url.URL, error) { return proxyURL, nil }
+	t.Cleanup(func() { envProxy = originalProxy })
+	store := newDownloadStore()
+	store.policy = downloadPolicy{useProxy: true, allowAnyHost: true, skipTLSVerify: true}
+	dest := filepath.Join(t.TempDir(), "model.gguf")
+	if _, err := store.downloadFileTo(store.httpClient(), "https://models.example.com/model.gguf", "hf_secret", dest, "", &downloadJob{}); err != nil {
+		t.Fatalf("proxied download failed: %v", err)
+	}
+	if !proxyHit {
+		t.Fatal("expected request to go through HTTPS_PROXY")
+	}
+	if targetAuth != "" {
+		t.Fatalf("Authorization header leaked to non-HF host via proxy: %q", targetAuth)
+	}
+
+	// With USE_PROXY=1 and no proxy matching the URL, Fake-IP/private DNS must still fail closed.
+	envProxy = func(_ *http.Request) (*url.URL, error) { return nil, nil }
+	dest2 := filepath.Join(t.TempDir(), "model2.gguf")
+	if _, err := store.downloadFileTo(store.httpClient(), "https://models.example.com/model.gguf", "", dest2, "", &downloadJob{}); err == nil {
+		t.Fatal("expected direct Fake-IP resolution to fail without HTTPS_PROXY")
 	}
 }

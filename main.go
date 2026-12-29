@@ -63,6 +63,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	store := newDownloadStoreWithContext(ctx)
+	store.policy = policyFromEnv()
 	address := ":" + port
 	server := &http.Server{
 		Addr:              address,
